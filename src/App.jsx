@@ -1,0 +1,489 @@
+import { useState, useRef, useEffect } from 'react';
+import { supabase } from './supabaseClient';
+import { EVENT_CODE } from './config';
+import ScoreInput from './ScoreInput';
+
+const PENDING = 'test26_pending_code';
+const lsKey = (id) => `test26_${id}`;
+
+// Unscored categories count as 0 toward the running total — this is a live,
+// provisional view while judging is in progress, not a final placement.
+function entryStats(entryId, categories, scores) {
+  let total = 0;
+  let scoredCount = 0;
+  for (const c of categories) {
+    const cell = scores[`${entryId}|${c.id}`];
+    if (cell && cell.value != null) { total += cell.value; scoredCount++; }
+  }
+  return { total, scoredCount, avg: categories.length ? total / categories.length : 0 };
+}
+
+function sortedEntries(entries, categories, scores, sortOrder) {
+  if (sortOrder === 'rank') {
+    return [...entries].sort((a, b) => entryStats(b.id, categories, scores).total - entryStats(a.id, categories, scores).total);
+  }
+  return [...entries].sort((a, b) => a.entry_number - b.entry_number);
+}
+
+// Splits on the first sentence-ending punctuation so the modal can show a
+// short teaser with the rest tucked behind a "more" toggle.
+function splitFirstSentence(text) {
+  if (!text) return [null, null];
+  const match = text.match(/^(.*?[.?!])(?:\s+(.*))?$/s);
+  if (!match) return [text, null];
+  return [match[1], match[2] || null];
+}
+
+function CategoryDescription({ text }) {
+  const [expanded, setExpanded] = useState(false);
+  const [first, rest] = splitFirstSentence(text);
+  if (!first) return null;
+  return (
+    <div className="cat-desc">
+      <span>{first}</span>
+      {rest && (
+        <>
+          {' '}
+          <button type="button" className="cat-desc-toggle" onClick={() => setExpanded((v) => !v)}>
+            {expanded ? 'less' : 'more'}
+          </button>
+          {expanded && <div className="cat-desc-rest">{rest}</div>}
+        </>
+      )}
+    </div>
+  );
+}
+
+function timeAgo(date) {
+  if (!date) return '';
+  const seconds = Math.floor((Date.now() - date.getTime()) / 1000);
+  if (seconds < 5) return 'just now';
+  if (seconds < 60) return `${seconds}s ago`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes === 1) return '1 min ago';
+  return `${minutes} min ago`;
+}
+
+function saveStatusLabel(status, lastSavedAt) {
+  switch (status) {
+    case 'saving': return 'Saving…';
+    case 'retrying': return 'Save failed — retrying…';
+    case 'error': return 'Save failed — reopen this entry to try again';
+    case 'saved': return `Saved ${timeAgo(lastSavedAt)}`;
+    default: return '';
+  }
+}
+
+export default function App() {
+  const [session, setSession] = useState(null);
+  const [ready, setReady] = useState(false);
+  const [step, setStep] = useState('code');
+  const [error, setError] = useState('');
+  const [info, setInfo] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const [codeInput, setCodeInput] = useState('');
+  const [email, setEmail] = useState('');
+  const [nameInput, setNameInput] = useState('');
+
+  const [eventRow, setEventRow] = useState(null);
+  const [categories, setCategories] = useState([]);
+  const [entries, setEntries] = useState([]);
+  const [scores, setScores] = useState({});
+  const [notes, setNotes] = useState({});
+  const [openEntry, setOpenEntry] = useState(null);
+  const [sortOrder, setSortOrder] = useState('rank');
+  const [saveStatus, setSaveStatus] = useState('idle');
+  const [lastSavedAt, setLastSavedAt] = useState(null);
+
+  const ejRef = useRef(null);
+  const scoresRef = useRef({});
+  const notesRef = useRef({});
+  const dirty = useRef(new Set());
+  const timers = useRef({});
+  const retries = useRef({});
+  const inFlight = useRef(0);
+  const hardFailed = useRef(new Set());
+
+  useEffect(() => { scoresRef.current = scores; }, [scores]);
+  useEffect(() => { notesRef.current = notes; }, [notes]);
+
+  useEffect(() => {
+    let mounted = true;
+    supabase.auth.getSession().then(({ data }) => {
+      if (!mounted) return;
+      setSession(data.session);
+      if (data.session) bootstrap(data.session); else setReady(true);
+    });
+    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => {
+      setSession(s);
+      if (s) bootstrap(s);
+    });
+    return () => { mounted = false; sub.subscription.unsubscribe(); };
+  }, []);
+
+  useEffect(() => {
+    const iv = setInterval(() => { dirty.current.forEach((k) => flush(k)); }, 60000);
+    const onVis = () => { if (document.visibilityState === 'visible') dirty.current.forEach((k) => flush(k)); };
+    document.addEventListener('visibilitychange', onVis);
+    return () => { clearInterval(iv); document.removeEventListener('visibilitychange', onVis); };
+  }, []);
+
+  // Tick every 15s so "Saved X ago" stays fresh without a real state change
+  useEffect(() => {
+    const iv = setInterval(() => {
+      setLastSavedAt((prev) => (prev ? new Date(prev.getTime()) : prev));
+    }, 15000);
+    return () => clearInterval(iv);
+  }, []);
+
+  async function bootstrap(s) {
+    setError('');
+    const { data: ev } = await supabase.from('events').select('*').ilike('event_code', EVENT_CODE).maybeSingle();
+    if (!ev) { setError('Event not found. Refresh and try again.'); setReady(true); return; }
+    setEventRow(ev);
+    const { data: judge } = await supabase.from('judges').select('*').eq('user_id', s.user.id).maybeSingle();
+    if (!judge) {
+      setStep(localStorage.getItem(PENDING) === EVENT_CODE ? 'name' : 'code');
+      setReady(true); return;
+    }
+    setNameInput(judge.display_name || '');
+    const { data: enrollment } = await supabase.from('event_judges').select('*').eq('event_id', ev.id).eq('judge_id', judge.id).maybeSingle();
+    if (!enrollment) {
+      if (localStorage.getItem(PENDING) === EVENT_CODE) { await enroll(ev, judge); }
+      else { setStep('code'); setReady(true); }
+      return;
+    }
+    ejRef.current = enrollment;
+    if (enrollment.submitted_at) { setStep('submitted'); setReady(true); return; }
+    await loadScoring(ev, enrollment);
+  }
+
+  async function enroll(ev, judge) {
+    const { data: enrollment, error: e } = await supabase.from('event_judges').insert({ event_id: ev.id, judge_id: judge.id }).select().single();
+    if (e) { setError('Could not join the event. Try again.'); setReady(true); return; }
+    ejRef.current = enrollment;
+    await loadScoring(ev, enrollment);
+  }
+
+  async function loadScoring(ev, enrollment) {
+    const { data: tracks } = await supabase.from('event_tracks').select('*').eq('event_id', ev.id).order('display_order');
+    const track = tracks && tracks[0];
+    if (!track) { setError('No track configured.'); setReady(true); return; }
+    const [{ data: cats }, { data: ents }] = await Promise.all([
+      supabase.from('categories').select('*').eq('track_id', track.id).order('display_order'),
+      supabase.from('entries').select('*').eq('track_id', track.id).order('entry_number'),
+    ]);
+    setCategories(cats || []);
+    setEntries(ents || []);
+    const [{ data: savedScores }, { data: savedNotes }] = await Promise.all([
+      supabase.from('scores').select('entry_id,category_id,raw_score,note').eq('event_judge_id', enrollment.id),
+      supabase.from('entry_notes').select('entry_id,note').eq('event_judge_id', enrollment.id),
+    ]);
+    const sMap = {};
+    (savedScores || []).forEach((r) => { sMap[`${r.entry_id}|${r.category_id}`] = { value: r.raw_score, note: r.note || '' }; });
+    const nMap = {};
+    (savedNotes || []).forEach((r) => { nMap[r.entry_id] = r.note || ''; });
+    try {
+      const local = JSON.parse(localStorage.getItem(lsKey(enrollment.id)) || 'null');
+      if (local && local.scores) Object.assign(sMap, local.scores);
+      if (local && local.notes) Object.assign(nMap, local.notes);
+    } catch (_) {}
+    scoresRef.current = sMap; notesRef.current = nMap;
+    setScores(sMap); setNotes(nMap);
+    localStorage.removeItem(PENDING);
+    setStep('scoring'); setReady(true);
+  }
+
+  function mirrorNow(s, n) {
+    const id = ejRef.current && ejRef.current.id;
+    if (!id) return;
+    try { localStorage.setItem(lsKey(id), JSON.stringify({ scores: s, notes: n, t: Date.now() })); } catch (_) {}
+  }
+
+  function setValue(eid, cid, value) {
+    const key = `${eid}|${cid}`;
+    const cur = scoresRef.current[key] || {};
+    const next = { ...scoresRef.current, [key]: { value, note: cur.note || '' } };
+    scoresRef.current = next; setScores(next); mirrorNow(next, notesRef.current); queue('s:' + key);
+  }
+  function setScoreNote(eid, cid, note) {
+    const key = `${eid}|${cid}`;
+    const cur = scoresRef.current[key] || {};
+    const next = { ...scoresRef.current, [key]: { value: cur.value != null ? cur.value : null, note } };
+    scoresRef.current = next; setScores(next); mirrorNow(next, notesRef.current); queue('s:' + key);
+  }
+  function setEntryNote(eid, note) {
+    const next = { ...notesRef.current, [eid]: note };
+    notesRef.current = next; setNotes(next); mirrorNow(scoresRef.current, next); queue('n:' + eid);
+  }
+
+  function queue(key) {
+    dirty.current.add(key);
+    clearTimeout(timers.current[key]);
+    timers.current[key] = setTimeout(() => flush(key), 600);
+  }
+
+  async function flush(key) {
+    if (!ejRef.current) return;
+    const ejId = ejRef.current.id;
+    dirty.current.delete(key);
+    inFlight.current += 1;
+    setSaveStatus('saving');
+    let ok = true;
+    try {
+      if (key.startsWith('s:')) {
+        const [eid, cid] = key.slice(2).split('|');
+        const cell = scoresRef.current[`${eid}|${cid}`] || {};
+        const payload = { event_judge_id: ejId, entry_id: eid, category_id: cid, raw_score: cell.value != null ? cell.value : null, note: cell.note || null, is_self_score: false };
+        const { error: e } = await supabase.from('scores').upsert(payload, { onConflict: 'event_judge_id,entry_id,category_id' });
+        if (e) throw e;
+      } else if (key.startsWith('n:')) {
+        const eid = key.slice(2);
+        const payload = { event_judge_id: ejId, entry_id: eid, note: notesRef.current[eid] || null };
+        const { error: e } = await supabase.from('entry_notes').upsert(payload, { onConflict: 'event_judge_id,entry_id' });
+        if (e) throw e;
+      }
+      retries.current[key] = 0;
+      hardFailed.current.delete(key);
+    } catch (e) {
+      ok = false;
+      const n = (retries.current[key] || 0) + 1;
+      retries.current[key] = n;
+      if (n <= 5) {
+        dirty.current.add(key);
+        setTimeout(() => flush(key), Math.min(1000 * Math.pow(2, n), 15000));
+      } else {
+        // Retries exhausted — stop hammering Supabase, but keep this flagged
+        // so the status indicator doesn't quietly report "saved" for a write
+        // that never actually landed.
+        hardFailed.current.add(key);
+      }
+    } finally {
+      inFlight.current -= 1;
+    }
+    if (hardFailed.current.size > 0) {
+      setSaveStatus('error');
+    } else if (!ok) {
+      setSaveStatus('retrying');
+    } else if (inFlight.current === 0 && dirty.current.size === 0) {
+      setSaveStatus('saved');
+      setLastSavedAt(new Date());
+    }
+  }
+
+  async function signInGoogle() {
+    setError('');
+    const { error: e } = await supabase.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: window.location.origin } });
+    if (e) setError('Google sign-in failed. Try email or guest.');
+  }
+  async function sendMagic() {
+    setError(''); setInfo('');
+    const addr = email.trim();
+    if (!addr) { setError('Enter your email first.'); return; }
+    setBusy(true);
+    const { error: e } = await supabase.auth.signInWithOtp({ email: addr, options: { emailRedirectTo: window.location.origin } });
+    setBusy(false);
+    if (e) setError('Could not send the link. Check the address.'); else setInfo('Check your email for a sign-in link.');
+  }
+  async function signInGuest() {
+    setError('');
+    const { error: e } = await supabase.auth.signInAnonymously();
+    if (e) setError('Guest sign-in is not enabled. Use email or Google.');
+  }
+
+  function submitCode() {
+    setError('');
+    const code = codeInput.trim().toUpperCase();
+    if (!code) return;
+    if (code !== EVENT_CODE) { setError('Code not recognized. Check with the organizer.'); return; }
+    localStorage.setItem(PENDING, EVENT_CODE);
+    if (session) bootstrap(session); else setStep('signin');
+  }
+
+  async function submitName() {
+    setError('');
+    const nm = nameInput.trim();
+    if (!nm) { setError('Enter a name so your scores are labeled.'); return; }
+    if (!session) { setStep('signin'); return; }
+    setBusy(true);
+    let judge;
+    const { data: existing } = await supabase.from('judges').select('*').eq('user_id', session.user.id).maybeSingle();
+    if (existing) {
+      const { data: upd } = await supabase.from('judges').update({ display_name: nm }).eq('id', existing.id).select().single();
+      judge = upd || existing;
+    } else {
+      const { data: ins, error: ie } = await supabase.from('judges').insert({ user_id: session.user.id, display_name: nm, email: session.user.email || null }).select().single();
+      if (ie || !ins) { setBusy(false); setError('Could not save your name. Try again.'); return; }
+      judge = ins;
+    }
+    const ev = eventRow || (await supabase.from('events').select('*').ilike('event_code', EVENT_CODE).maybeSingle()).data;
+    if (!ev) { setBusy(false); setError('Event not found. Refresh.'); return; }
+    await enroll(ev, judge);
+    setBusy(false);
+  }
+
+  async function submitAll() {
+    if (!ejRef.current) return;
+    setBusy(true);
+    const pending = Array.from(dirty.current);
+    await Promise.all(pending.map((k) => flush(k)));
+    const { error: e } = await supabase.from('event_judges').update({ submitted_at: new Date().toISOString() }).eq('id', ejRef.current.id);
+    setBusy(false);
+    if (e) { setError('Submit failed — your scores are saved. Try submitting again.'); return; }
+    setStep('submitted');
+  }
+
+  if (!ready) return (<div className="wrap"><div className="center muted-note">Loading…</div></div>);
+
+  return (
+    <div className="wrap">
+      <div className="logo-header">
+        <img src="/hash-masters-logo.png" alt="Hash Masters Final Round" className="logo-header-img" />
+      </div>
+      {step === 'code' && (<>
+        <div className="eyebrow">Blind Judging</div>
+        <h1>Enter event code</h1>
+        <p className="sub">Your organizer gave you a code to unlock scoring.</p>
+        <label>Event code</label>
+        <input type="text" value={codeInput} onChange={(e) => setCodeInput(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && submitCode()} placeholder="HASHMASTERFINALROUND26" autoCapitalize="characters" />
+        <button className="btn primary" onClick={submitCode}>Continue</button>
+        {error && <div className="err">{error}</div>}
+      </>)}
+
+      {step === 'signin' && (<>
+        <div className="eyebrow">HASH MASTERS FINAL ROUND</div>
+        <h1>Sign in to score</h1>
+        <p className="sub">This keeps your scores tied to you across devices.</p>
+        <button className="btn primary" onClick={signInGoogle}>Continue with Google</button>
+        <div className="divider">or</div>
+        <label>Email sign-in link</label>
+        <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@email.com" />
+        <button className="btn outline" onClick={sendMagic} disabled={busy}>{busy ? 'Sending…' : 'Email me a link'}</button>
+        <div className="divider">or</div>
+        <button className="btn ghost" onClick={signInGuest}>Continue as guest</button>
+        {info && <div className="ok">{info}</div>}
+        {error && <div className="err">{error}</div>}
+      </>)}
+
+      {step === 'name' && (<>
+        <div className="eyebrow">HASH MASTERS FINAL ROUND</div>
+        <h1>What should we call you?</h1>
+        <p className="sub">This labels your scores. It isn't shown to other judges.</p>
+        <label>Judge name</label>
+        <input type="text" value={nameInput} onChange={(e) => setNameInput(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && submitName()} placeholder="Your name" />
+        <button className="btn primary" onClick={submitName} disabled={busy}>{busy ? 'Starting…' : 'Start scoring'}</button>
+        {error && <div className="err">{error}</div>}
+      </>)}
+
+      {step === 'scoring' && (<>
+        <div className="eyebrow">HASH MASTERS FINAL ROUND</div>
+        <h1>Score the entries</h1>
+        <p className="sub">Blind — entry numbers only. Tap an entry to score it.</p>
+        {saveStatus !== 'idle' && (
+          <div className={'save-status' + ((saveStatus === 'error' || saveStatus === 'retrying') ? ' save-status-error' : '')}>
+            {saveStatusLabel(saveStatus, lastSavedAt)}
+          </div>
+        )}
+
+        <div className="sort-toggle">
+          <button className={'sort-opt' + (sortOrder === 'rank' ? ' active' : '')} onClick={() => setSortOrder('rank')}>Ranking</button>
+          <button className={'sort-opt' + (sortOrder === 'sequential' ? ' active' : '')} onClick={() => setSortOrder('sequential')}>Entry #</button>
+        </div>
+
+        <ul className="entry-list">
+          {sortedEntries(entries, categories, scores, sortOrder).map((en, idx) => {
+            const { avg, scoredCount } = entryStats(en.id, categories, scores);
+            return (
+              <li className="entry-row" key={en.id} onClick={() => setOpenEntry(en.id)}>
+                {sortOrder === 'rank' && <span className="entry-row-pos">{idx + 1}</span>}
+                <span className="entry-row-num">
+                  Entry #{en.entry_number}
+                  {en.yield_pct != null && <span className="entry-row-yield">Yield {en.yield_pct}%</span>}
+                </span>
+                <span className="entry-row-progress">{scoredCount}/{categories.length}</span>
+                <span className="entry-row-avg">{scoredCount ? avg.toFixed(1) + '/10' : '—'}</span>
+              </li>
+            );
+          })}
+        </ul>
+
+        <button className="btn primary" onClick={submitAll} disabled={busy}>{busy ? 'Submitting…' : 'Submit my scores'}</button>
+        {error && <div className="err">{error}</div>}
+        <p className="muted-note" style={{ marginTop: '12px' }}>You can return and change scores until you submit.</p>
+
+        {openEntry != null && (
+          <EntryModal
+            entry={entries.find((e) => e.id === openEntry)}
+            categories={categories}
+            scores={scores}
+            note={notes[openEntry] || ''}
+            disabled={busy}
+            saveStatus={saveStatus}
+            lastSavedAt={lastSavedAt}
+            onCommitScore={(cid, v) => setValue(openEntry, cid, v)}
+            onCommitCategoryNote={(cid, n) => setScoreNote(openEntry, cid, n)}
+            onCommitEntryNote={(n) => setEntryNote(openEntry, n)}
+            onClose={() => {
+              Array.from(dirty.current).forEach((k) => flush(k));
+              setOpenEntry(null);
+            }}
+          />
+        )}
+      </>)}
+
+      {step === 'submitted' && (
+        <div className="center">
+          <div className="big-check">✓</div>
+          <h1>Scores submitted</h1>
+          <p className="muted-note">Thanks, {nameInput || 'judge'}. Your scores are locked in for Hash Masters Final Round.</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function EntryModal({ entry, categories, scores, note, disabled, saveStatus, lastSavedAt, onCommitScore, onCommitCategoryNote, onCommitEntryNote, onClose }) {
+  if (!entry) return null;
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <div>
+            <h2>Entry #{entry.entry_number}</h2>
+            {entry.yield_pct != null && <div className="entry-yield">Yield: {entry.yield_pct}%</div>}
+          </div>
+          <div className="modal-header-right">
+            {saveStatus !== 'idle' && (
+              <span className={'save-status' + ((saveStatus === 'error' || saveStatus === 'retrying') ? ' save-status-error' : '')}>
+                {saveStatusLabel(saveStatus, lastSavedAt)}
+              </span>
+            )}
+            <button className="close-btn" onClick={onClose} aria-label="Close">×</button>
+          </div>
+        </div>
+        <div className="modal-body">
+          {categories.map((c) => {
+            const key = `${entry.id}|${c.id}`;
+            const cell = scores[key];
+            return (
+              <div className="cat" key={c.id}>
+                <ScoreInput
+                  categoryName={c.name}
+                  value={cell && cell.value != null ? cell.value : null}
+                  onCommit={(v) => onCommitScore(c.id, v)}
+                  disabled={disabled}
+                />
+                <CategoryDescription text={c.description} />
+                <div className="note-label">Note (optional)</div>
+                <textarea value={(cell && cell.note) || ''} onChange={(e) => onCommitCategoryNote(c.id, e.target.value)} />
+              </div>
+            );
+          })}
+          <div className="note-label" style={{ marginTop: '16px' }}>Overall note for this entry</div>
+          <textarea value={note} onChange={(e) => onCommitEntryNote(e.target.value)} />
+        </div>
+      </div>
+    </div>
+  );
+}
