@@ -1,3 +1,9 @@
-// Only hardcoded value in this skin. Track, categories, and entries
-// are all pulled live from Supabase for whatever event this points at.
+// The event this deployment serves. Judges never type a code: the app loads
+// this event straight onto the sign-in screen (Google or email link).
+// A link with ?event=CODE overrides it (handy for testing).
 export const EVENT_CODE = 'HASHMASTERFINALROUND26'
+
+// Shown before sign-in, while the event's own name and round (from the
+// database) haven't loaded yet.
+export const EVENT_LABEL = 'Hash Masters Challenge'
+export const ROUND_LABEL = 'Final Round'
