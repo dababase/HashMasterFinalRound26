@@ -14,7 +14,6 @@ export const GUIDE = [
   { p: 'Please be courteous when writing your notes. You are more than welcome and strongly encouraged to share your honest opinions. But please also be mindful that someone put a lot of work and love into their entries, so don’t just shit on them without also offering some helpful advice on how they can also improve. This is a learning experience for everyone, and positive feedback coupled with honest opinions is how we learn and improve.' },
   { p: '**Make sure to score your entries to reflect the order of your favorites or winners.**' },
   { p: 'Final scoring will be based on everyone’s final order of competitors vs. their scores. As scoring can vary widely between judges, the ordering gives us a more accurate representation based on competitors’ placement.' },
-  { p: 'Make sure all scores are entered into the Dababase.App link by **6pm PST on December 11th**. Scoring will be closed at 6pm PST.' },
 
   { h: 'Scoring Categories' },
   { ul: [
